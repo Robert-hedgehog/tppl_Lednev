@@ -1,5 +1,5 @@
 from .errors import InterpreterError
-from .nodes import Assign, BinOp, Compound, Node, NoOp, Number, UnaryOp, Var
+from .nodes import Assign, BinOp, Compound, Node, NoOp, Number, UnaryOp, Var, Print
 from .parser import Parser
 
 
@@ -58,7 +58,7 @@ class Interpreter(NodeVisitor):
     def visit_binop(self, node: BinOp):
         left = self.visit(node.left)
         right = self.visit(node.right)
-        match node.op.value:
+        match node.op.value.lower():
             case "+":
                 return left + right
             case "-":
@@ -71,6 +71,12 @@ class Interpreter(NodeVisitor):
                         "runtime", "division by zero", node.op.line, node.op.col
                     )
                 return left / right
+            case "mod":
+                if right == 0:
+                    raise InterpreterError(
+                        "runtime", "division by zero", node.op.line, node.op.col
+                    )
+                return left % right
 
     def visit_unaryop(self, node: UnaryOp):
         value = self.visit(node.operand)
@@ -81,3 +87,7 @@ class Interpreter(NodeVisitor):
     def run(self, code: str):
         self.scopes = []
         return self.visit(self.parser.parse(code))
+    
+    def visit_print(self, node:Print):
+        value = self.visit(node.expr)
+        print(value)

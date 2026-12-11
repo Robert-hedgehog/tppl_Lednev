@@ -5,6 +5,8 @@ OPERATORS = "+-*/"
 KEYWORDS = {
     "BEGIN": TokenType.BEGIN,
     "END": TokenType.END,
+    "MOD": TokenType.MOD,
+    "PRINT": TokenType.PRINT,
 }
 
 

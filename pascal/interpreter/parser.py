@@ -1,7 +1,7 @@
 from typing import List
 from .errors import InterpreterError
 from .lexer import Lexer
-from .nodes import Assign, BinOp, Compound, Node, NoOp, Number, UnaryOp, Var
+from .nodes import Assign, BinOp, Compound, Node, NoOp, Number, UnaryOp, Var, Print
 from .token import Token, TokenType
 
 EXPECTED_LABELS = {
@@ -13,6 +13,7 @@ EXPECTED_LABELS = {
     TokenType.LPAREN: "'('",
     TokenType.RPAREN: "')'",
     TokenType.DOT: "'.'",
+    TokenType.PRINT: "'PRINT'",
 }
 
 
@@ -29,6 +30,7 @@ class Parser:
         tokens = []
         while True:
             token = self._lexer.next()
+
             tokens.append(token)
             if token.type_ == TokenType.EOF:
                 return tokens
@@ -62,7 +64,7 @@ class Parser:
         statements = self.statement_list()
         if self._current_token.type_ != TokenType.END:
             tok = self._current_token
-            if tok.type_ in (TokenType.ID, TokenType.BEGIN):
+            if tok.type_ in (TokenType.ID, TokenType.BEGIN, TokenType.PRINT):
                 raise InterpreterError("syntax", "expected ';'", tok.line, tok.col)
             raise InterpreterError("syntax", "expected 'END'", tok.line, tok.col)
         self.check_token(TokenType.END)
@@ -80,7 +82,13 @@ class Parser:
             return self.complex_statement()
         if self._current_token.type_ == TokenType.ID:
             return self.assignment()
+        if self._current_token.type_ == TokenType.PRINT:
+            return self.print_stmt()
         return NoOp()
+    
+    def print_stmt(self) -> Print:
+        self.check_token(TokenType.PRINT)
+        return Print(self.expr())
 
     def assignment(self) -> Assign:
         var = self.variable()
@@ -117,11 +125,11 @@ class Parser:
     def term(self) -> Node:
         result = self.factor()
         while (
-            self._current_token.type_ == TokenType.OPERATOR
-            and self._current_token.value in ("*", "/")
+            (self._current_token.type_ == TokenType.OPERATOR
+            and self._current_token.value in ("*", "/")) or self._current_token.type_ == TokenType.MOD
         ):
             token = self._current_token
-            self.check_token(TokenType.OPERATOR)
+            self.check_token(token.type_)
             result = BinOp(result, token, self.factor())
         return result
 

@@ -24,8 +24,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--boot-delay",
         type=float,
-        default=0.0,
-        help="Seconds to wait after opening port for MCU reboot (e.g. 2.0 for Arduino)",
+        default=2.5,
+        help="Seconds to wait after opening port for MCU reboot (e.g. 2.5 for Arduino)",
     )
     return parser
 

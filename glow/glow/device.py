@@ -106,7 +106,7 @@ class DeviceClient:
         frame = build_frame(leds)
         self._transport.write_line(frame)
         for _ in range(2):
-            resp = self._transport.read_line(timeout=1.0)
+            resp = self._transport.read_line(timeout=2.5)
             if resp == "READY":
                 continue
             if resp == "OK":

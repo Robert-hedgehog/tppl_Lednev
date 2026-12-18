@@ -113,17 +113,21 @@ off 0;
 
 ### Режим устройства / эмулятора (Linux / WSL / macOS)
 
+Каждая команда ниже запускается в **отдельном терминале**:
+
 1. Создайте пару виртуальных последовательных портов:
    ```bash
    socat -d -d PTY,raw,echo=0 PTY,raw,echo=0
    ```
+   Утилита выведет два сгенерированных порта (например, `/dev/pts/12` и `/dev/pts/13` — подставьте именно те номера, которые появятся у вас).
+
 2. Запустите эмулятор на первом порту (для `simulator.py` требуется `pyserial`):
    ```bash
-   python simulator.py /dev/pts/12
+   python simulator.py /dev/pts/<ваш порт>
    ```
 3. Запустите интерпретатор на втором порту:
    ```bash
-   python main.py path/to/program.glow --device /dev/pts/13
+   python main.py path/to/program.glow --device /dev/pts/<ваш порт>
    ```
 
 ## Тестирование

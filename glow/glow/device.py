@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import os
 import select
 import termios
+import time
 import tty
 from typing import Protocol
 
@@ -45,7 +46,7 @@ def build_frame(leds: list[LEDState]) -> str:
 
 class Transport(Protocol):
     def write_line(self, data: str) -> None: ...
-    def read_line(self, timeout: float = 1.0) -> str: ...
+    def read_line(self, timeout: float = 2.5) -> str: ...
     def close(self) -> None: ...
 
 
@@ -58,16 +59,8 @@ class SerialTransport:
             raise GlowError("runtime", f"cannot open device {port!r}: {exc}") from exc
 
         try:
-            tty.setraw(self._fd, termios.TCSANOW)
+            tty.setraw(self._fd)
             attrs = termios.tcgetattr(self._fd)
-            attrs[2] = (
-                (attrs[2] & ~(termios.PARENB | termios.CSTOPB | termios.CSIZE))
-                | termios.CS8
-                | termios.CREAD
-                | termios.CLOCAL
-            )
-            if hasattr(termios, "CRTSCTS"):
-                attrs[2] &= ~termios.CRTSCTS
             baud_const = getattr(termios, f"B{baudrate}", None)
             if baud_const is not None:
                 attrs[4] = baud_const
@@ -76,13 +69,34 @@ class SerialTransport:
         except termios.error:
             pass
 
+    def wait_ready(self, timeout: float = 2.5) -> str:
+        time.sleep(0.2)
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            ready, _, _ = select.select([self._fd], [], [], remaining)
+            if not ready:
+                return ""
+            chunk = os.read(self._fd, 1)
+            if not chunk or chunk == b"\n":
+                return buf.decode("utf-8", errors="ignore").strip()
+            if chunk != b"\r":
+                buf.extend(chunk)
+
     def write_line(self, data: str) -> None:
         os.write(self._fd, (data + "\n").encode("utf-8"))
 
-    def read_line(self, timeout: float = 1.0) -> str:
+    def read_line(self, timeout: float = 2.5) -> str:
         buf = bytearray()
+        deadline = time.monotonic() + timeout
         while True:
-            ready, _, _ = select.select([self._fd], [], [], timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GlowError("runtime", f"device timeout on {self.port!r}")
+            ready, _, _ = select.select([self._fd], [], [], remaining)
             if not ready:
                 raise GlowError("runtime", f"device timeout on {self.port!r}")
             chunk = os.read(self._fd, 1)

@@ -24,8 +24,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--boot-delay",
         type=float,
-        default=2.5,
-        help="Seconds to wait after opening port for MCU reboot (e.g. 2.5 for Arduino)",
+        default=0.0,
+        help="Extra seconds to wait after opening port (default: 0.0)",
     )
     return parser
 
@@ -47,9 +47,9 @@ def main(argv: list[str] | None = None) -> int:
     device_client: DeviceClient | None = None
     try:
         if args.device is not None:
-            device_client = DeviceClient(
-                SerialTransport(args.device, baudrate=args.baud)
-            )
+            transport = SerialTransport(args.device, baudrate=args.baud)
+            device_client = DeviceClient(transport)
+            transport.wait_ready(timeout=2.5)
             if args.boot_delay > 0:
                 time.sleep(args.boot_delay)
         trace, total_ms = Interpreter().run(source, device=device_client)

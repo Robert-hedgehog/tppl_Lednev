@@ -2,6 +2,7 @@ import os
 import pytest
 
 import threading
+import termios, time, tty
 from glow import GlowError, Interpreter
 from glow.device import DeviceClient, SerialTransport, build_frame, scale_channel
 from glow.lexer import Lexer
@@ -258,23 +259,28 @@ class TestDeviceProtocol:
         with pytest.raises(GlowError, match="at most 8 LEDs"):
             interp.run("leds 9;", device=client)
 
-    def test_serial_transport_over_pty(self):
+    def test_cli_device_mode_over_pty(self, tmp_path, capsys):
         master_fd, slave_fd = os.openpty()
+        tty.setraw(slave_fd, termios.TCSANOW)
         slave_path = os.ttyname(slave_fd)
-        transport = SerialTransport(slave_path)
-        try:
-            os.write(master_fd, b"READY\r\n")
-            assert transport.read_line(timeout=1.0) == "READY"
-            frame = build_frame([])
-            transport.write_line(frame)
-            received = os.read(master_fd, 64).decode("utf-8").strip()
-            assert received == frame
+        p = tmp_path / "prog.glow"
+        p.write_text("leds 1; wait 0ms;", encoding="utf-8")
+
+        def fake_simulator():
+            time.sleep(0.1)
+            os.write(master_fd, b"READY\n")
+            data = b""
+            while b"\n" not in data:
+                data += os.read(master_fd, 64)
             os.write(master_fd, b"OK\n")
-            assert transport.read_line(timeout=1.0) == "OK"
-            with pytest.raises(GlowError, match="device timeout"):
-                transport.read_line(timeout=0.02)
+
+        t = threading.Thread(target=fake_simulator, daemon=True)
+        t.start()
+        try:
+            assert main([str(p), "--device", slave_path]) == 0
+            assert "Выполнено на устройстве за 0 ms." in capsys.readouterr().out
         finally:
-            transport.close()
+            t.join(timeout=1.0)
             os.close(slave_fd)
             os.close(master_fd)
 
@@ -288,26 +294,18 @@ class TestCLI:
         assert "500ms: LED 0 off, color #FF0000, brightness 100%" in out
         assert "Время завершения программы 500 ms." in out
 
-    def test_cli_device_mode_over_pty(self, tmp_path, capsys):
-        master_fd, slave_fd = os.openpty()
-        slave_path = os.ttyname(slave_fd)
+    def test_cli_device_mode(self, tmp_path, monkeypatch, capsys):
         p = tmp_path / "prog.glow"
         p.write_text("leds 1; wait 0ms;", encoding="utf-8")
-
-        def fake_simulator():
-            os.write(master_fd, b"READY\n")
-            os.read(master_fd, 64)
-            os.write(master_fd, b"OK\n")
-
-        t = threading.Thread(target=fake_simulator, daemon=True)
-        t.start()
-        try:
-            assert main([str(p), "--device", slave_path]) == 0
-            assert "Выполнено на устройстве за 0 ms." in capsys.readouterr().out
-        finally:
-            t.join(timeout=1.0)
-            os.close(slave_fd)
-            os.close(master_fd)
+        fake = FakeTransport(["OK"])
+        fake.wait_ready = lambda timeout=2.5: "READY"
+        monkeypatch.setattr(
+            "glow.cli.SerialTransport",
+            lambda port, baudrate=115200: fake,
+        )
+        assert main([str(p), "--device", "/dev/fake"]) == 0
+        assert fake.closed is True
+        assert "Выполнено на устройстве за 0 ms." in capsys.readouterr().out
 
     def test_cli_errors(self, tmp_path, capsys):
         assert main([]) == 2

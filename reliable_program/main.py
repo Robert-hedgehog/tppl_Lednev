@@ -7,7 +7,6 @@ import socket
 import struct
 import sys
 from threading import Event, Thread
-import time
 
 HOSTS = ("84.237.21.36", "95.163.237.76")
 SECRET_KEY = b"isu_pt"
@@ -59,6 +58,16 @@ def parse_packet(packet, packet_size, fmt):
     return data
 
 
+def is_valid_reading(server_name, data):
+    if server_name == "server1":
+        _, temp, pressure = data
+        return -50.0 <= temp <= 60.0 and 800 <= pressure <= 1200
+    if server_name == "server2":
+        _, x, y, z = data
+        return all(-1000 <= v <= 1000 for v in (x, y, z))
+    return True
+
+
 class Request:
 
     def __init__(self, hosts, port, packet_size, fmt, q, stop_event, host_offset=0):
@@ -70,6 +79,7 @@ class Request:
         self.stop_event = stop_event
         self.host_offset = host_offset
         self.sock = None
+        self.sent = 0
 
     def _connect(self, host):
         sock = socket.create_connection((host, self.port), timeout=CONNECT_TIMEOUT)
@@ -103,6 +113,7 @@ class Request:
             bad_streak = 0
             try:
                 while not self.stop_event.is_set():
+                    self.sent += 1
                     self.sock.sendall(b"get")
                     packet = recv_exact(self.sock, self.packet_size)
                     if not packet:
@@ -138,6 +149,7 @@ class Writer:
         self.received = 0
         self.valid = 0
         self.saved = 0
+        self.anomalies = 0
 
     def __call__(self):
         with open(self.filepath, "w", newline="", encoding="utf-8") as f:
@@ -156,6 +168,10 @@ class Writer:
                     continue
 
                 self.valid += 1
+                if not is_valid_reading(self.name, data):
+                    self.anomalies += 1
+                    continue
+
                 if data not in self.seen:
                     self.seen.add(data)
                     writer.writerow(data)
@@ -176,6 +192,7 @@ def collect(duration, output_dir=".", servers=SERVERS, hosts=HOSTS, connections=
     writers = []
     writer_threads = []
     worker_threads = []
+    requests_by_server = []
 
     for cfg in servers:
         q = Queue()
@@ -187,7 +204,8 @@ def collect(duration, output_dir=".", servers=SERVERS, hosts=HOSTS, connections=
         writers.append(w)
         writer_threads.append(wt)
 
-        for i in range(connections):
+        server_requests = []
+        for _ in range(connections):
             req = Request(
                 hosts=hosts,
                 port=cfg["port"],
@@ -195,11 +213,13 @@ def collect(duration, output_dir=".", servers=SERVERS, hosts=HOSTS, connections=
                 fmt=cfg["fmt"],
                 q=q,
                 stop_event=stop_event,
-                host_offset=i,
+                host_offset=0,
             )
+            server_requests.append(req)
             t = Thread(target=req, daemon=True)
             t.start()
             worker_threads.append(t)
+        requests_by_server.append(server_requests)
 
     try:
         stop_event.wait(duration)
@@ -214,7 +234,14 @@ def collect(duration, output_dir=".", servers=SERVERS, hosts=HOSTS, connections=
         for wt in writer_threads:
             wt.join(timeout=2.0)
 
-    return [w.summary() for w in writers]
+    lines = []
+    for w, reqs in zip(writers, requests_by_server):
+        total_sent = sum(r.sent for r in reqs)
+        pct = (w.valid / total_sent * 100) if total_sent else 0.0
+        lines.append(
+            f"{w.summary()} (sent={total_sent}, valid_rate={pct:.1f}%, anomalies={w.anomalies})"
+        )
+    return lines
 
 
 def main(argv=None):
@@ -248,6 +275,12 @@ def main(argv=None):
     if not (1 <= args.connections <= MAX_CONNECTIONS):
         print(f"error: --connections must be 1..{MAX_CONNECTIONS}", file=sys.stderr)
         return 1
+    
+    print(
+        f"Сбор данных запущен на {args.duration:g} c. Подождите.",
+        file=sys.stderr,
+        flush=True,
+    )
 
     for line in collect(args.duration, args.output_dir, connections=args.connections):
         print(line)

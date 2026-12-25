@@ -4,10 +4,19 @@ from pathlib import Path
 from queue import Queue
 import socket
 import struct
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
+import pytest
 
-from main import Request, SERVERS, Writer, collect, main, parse_packet
+from main import (
+    Request,
+    SERVERS,
+    Writer,
+    collect,
+    is_valid_reading,
+    main,
+    parse_packet,
+)
 
 
 def make_packet(fmt, *values):
@@ -29,7 +38,7 @@ class MockSensorServer:
         self._sock.settimeout(0.1)
         self._stop = Event()
         self._idx = 0
-        self._lock = __import__("threading").Lock()
+        self._lock = Lock()
         self._thread = Thread(target=self._serve, daemon=True)
         self._thread.start()
 
@@ -87,24 +96,48 @@ def test_parse_packet():
     assert parse_packet(p1, 15, ">Qfh") == (1765358400123456, 21.5, 1013)
     assert parse_packet(p1[:-1], 15, ">Qfh") is None
     assert parse_packet(p1[:-1] + bytes([(p1[-1] + 1) % 256]), 15, ">Qfh") is None
-    assert parse_packet(make_packet(">Qfh", 1, math.nan, 100), 15, ">Qfh") is None
+    assert parse_packet(make_packet(">Qfh", 1, math.nan, 1000), 15, ">Qfh") is None
+    assert parse_packet(make_packet(">Qfh", 1, math.inf, 1000), 15, ">Qfh") is None
 
-    p2 = make_packet(">Qiii", 1765358400123456, -10, 20, 9810)
-    assert parse_packet(p2, 21, ">Qiii") == (1765358400123456, -10, 20, 9810)
+    p2 = make_packet(">Qiii", 1765358400123456, -10, 20, 48)
+    assert parse_packet(p2, 21, ">Qiii") == (1765358400123456, -10, 20, 48)
 
 
-def test_writer_dedup_and_csv(tmp_path: Path):
+@pytest.mark.parametrize(
+    "server_name, data, expected",
+    [
+        ("server1", (1, 21.5, 1013), True),
+        ("server1", (1, -50.0, 800), True),
+        ("server1", (1, 60.0, 1200), True),
+        ("server1", (1, 999.99, -500), False),
+        ("server1", (1, 60.1, 1013), False),
+        ("server1", (1, -50.1, 1013), False),
+        ("server1", (1, 20.0, 799), False),
+        ("server1", (1, 20.0, 1201), False),
+        ("server2", (1, -8, 0, 49), True),
+        ("server2", (1, -1000, 1000, 0), True),
+        ("server2", (1, 1001, 0, 0), False),
+        ("server2", (1, 0, -1001, 0), False),
+        ("other", (1, 2), True),
+    ],
+)
+def test_is_valid_reading(server_name, data, expected):
+    assert is_valid_reading(server_name, data) is expected
+
+
+def test_writer_dedup_outliers_and_csv(tmp_path: Path):
     q = Queue()
     w = Writer(SERVERS[0], q, tmp_path)
     p1 = make_packet(">Qfh", 100, 20.0, 1000)
     p2 = make_packet(">Qfh", 100, 20.5, 1000)
+    glitch = make_packet(">Qfh", 101, 999.99, -500)
     bad = p1[:-1] + bytes([(p1[-1] + 1) % 256])
 
-    for pkt in (p1, p1, p2, bad, None):
+    for pkt in (p1, p1, p2, glitch, bad, None):
         q.put(pkt)
     w()
 
-    assert w.summary() == "server1: received=4, valid=3, saved=2"
+    assert w.summary() == "server1: received=5, valid=4, saved=2"
     with open(tmp_path / "temp_pressure.csv", newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
     assert rows[0] == ["timestamp_us", "temperature", "pressure"]
@@ -129,10 +162,10 @@ def test_collect_fragmented_duplicates_and_reconnect(tmp_path: Path):
         s1.stop()
         s2.stop()
 
-    assert summaries == [
-        "server1: received=5, valid=3, saved=2",
-        "server2: received=1, valid=1, saved=1",
-    ]
+    assert summaries[0].startswith("server1: received=5, valid=3, saved=2")
+    assert "valid_rate=" in summaries[0]
+    assert summaries[1].startswith("server2: received=1, valid=1, saved=1")
+    assert "valid_rate=" in summaries[1]
 
 
 def test_request_fallback_host(tmp_path: Path, monkeypatch):
@@ -162,12 +195,80 @@ def test_request_fallback_host(tmp_path: Path, monkeypatch):
         q.put(None)
         wt.join(timeout=1.0)
         assert w.saved == 1
+        assert req.sent >= 1
     finally:
         good.stop()
 
 
-def test_cli_validation(capsys):
+def test_request_bad_auth():
+    bad_auth = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bad_auth.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    bad_auth.bind(("127.0.0.1", 0))
+    bad_port = bad_auth.getsockname()[1]
+    bad_auth.listen(4)
+    stop = Event()
+
+    def serve_denied():
+        bad_auth.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = bad_auth.accept()
+                conn.recv(6)
+                conn.sendall(b"denied")
+                conn.close()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    st = Thread(target=serve_denied, daemon=True)
+    st.start()
+    q = Queue()
+    req = Request(("127.0.0.1",), bad_port, 15, ">Qfh", q, stop)
+    t = Thread(target=req, daemon=True)
+    t.start()
+    time.sleep(0.15)
+    stop.set()
+    t.join(timeout=1.0)
+    bad_auth.close()
+    st.join(timeout=1.0)
+    assert q.empty()
+
+
+def test_request_timeout_during_get(monkeypatch):
+    s = MockSensorServer([make_packet(">Qfh", 1, 20.0, 1000)])
+    monkeypatch.setattr(
+        "main.recv_exact",
+        lambda sock, size: (_ for _ in ()).throw(TimeoutError()),
+    )
+    q = Queue()
+    stop = Event()
+    req = Request(("127.0.0.1",), s.port, 15, ">Qfh", q, stop)
+    t = Thread(target=req, daemon=True)
+    t.start()
+    time.sleep(0.15)
+    stop.set()
+    t.join(timeout=1.0)
+    s.stop()
+    assert req.sent >= 1
+    assert q.empty()
+
+
+def test_cli_validation_and_success(tmp_path: Path, monkeypatch, capsys):
     assert main(["--duration", "0"]) == 1
     assert "duration" in capsys.readouterr().err
     assert main(["--connections", "5"]) == 1
     assert "connections" in capsys.readouterr().err
+    assert main(["--duration", "not_a_number"]) == 2
+
+    monkeypatch.setattr(
+        "main.collect",
+        lambda duration, output_dir, connections: [
+            "server1: received=1, valid=1, saved=1 (sent=1, valid_rate=100.0%)",
+            "server2: received=2, valid=2, saved=2 (sent=2, valid_rate=100.0%)",
+        ],
+    )
+    assert main(["--duration", "1", "--output-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "server1: received=1, valid=1, saved=1" in out
+    assert "server2: received=2, valid=2, saved=2" in out
